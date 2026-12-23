@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Adapted from ClayStan404/hexproof v3.3.0, .github/workflows/release.yml
+# SPDX-FileCopyrightText: 2026 Hexproof contributors
+# Add to .github/workflows/ in your repo. To embed the server list, set
+# the HEXPROOF_PUBLIC_SERVERS_JSON Actions secret to the JSON file's contents.
+name: Hexproof 3.3.0 - Intel Monterey
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      HEXPROOF_ARCH: x86_64
+      HEXPROOF_MACOS_DEPLOYMENT_TARGET: '12.0'
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      HEXPROOF_VERSION: '3.3.0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out upstream Hexproof v3.3.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ClayStan404/hexproof
+          ref: cd11a54521b9de69350938d4186fd96e909ab23e
+          persist-credentials: false
+
+      - name: Verify native Intel runner
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$HEXPROOF_ARCH"
+          xcodebuild -version
+          cmake --version
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: apps/server/go.sum
+      - uses: ./.github/actions/setup-forge-build
+      # Upstream setup-qt selects Qt 6.11, which requires macOS 13.
+      - name: Install Qt 6.9.3 for macOS 12
+        uses: jurplel/install-qt-action@48d3ad6db93f3627c8ee7a0454bc6f3744f7e730
+        with:
+          version: '6.9.3'
+          arch: clang_64
+          aqtversion: '==3.3.0'
+          modules: qtwebsockets qtimageformats qtshadertools qtmultimedia
+          cache: true
+      - name: Verify Monterey toolchain
+        run: |
+          set -euo pipefail
+          test "$(qmake -query QT_VERSION)" = '6.9.3'
+          go version | grep -E 'go1\.26(\.| )'
+
+      - name: Validate and stage the optional server directory
+        env:
+          HEXPROOF_PUBLIC_SERVERS_JSON: ${{ secrets.HEXPROOF_PUBLIC_SERVERS_JSON }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$HEXPROOF_PUBLIC_SERVERS_JSON" ]]; then
+            echo "::warning::No server directory supplied. Using example servers only."
+            exit 0
+          fi
+          directory="$RUNNER_TEMP/hexproof-servers.json"
+          python3 tools/write-server-directory.py "$directory"
+          echo "HEXPROOF_SERVER_DIRECTORY_FILE=$directory" >> "$GITHUB_ENV"
+          echo "Validated server directory for the Intel build."
+
+      # The package is ad-hoc signed, not notarized.
+      - name: Build Intel app and package with the upstream script
+        id: package
+        run: bash packaging/macos/build-bundle.sh
+
+      - name: Verify Intel binaries, signature, version and startup
+        id: verify
+        run: |
+          set -euo pipefail
+          archive="build/packages/Hexproof-${HEXPROOF_VERSION}-macos-${HEXPROOF_ARCH}.zip"
+          unpack="$(mktemp -d "$RUNNER_TEMP/hexproof.XXXXXX")"
+          ditto -x -k "$archive" "$unpack"
+          apps=("$unpack"/*.app)
+          bundle="${apps[0]}"
+          exe="$bundle/Contents/MacOS/hexproof"
+          test -x "$exe"
+          plugin="$(find "$bundle" -name libqwebp.dylib -print -quit)"
+          test -n "$plugin"
+          for binary in "$exe" "$bundle/Contents/MacOS/hexproof-forge-host" "$plugin"; do
+            echo "Checking $binary"
+            lipo "$binary" -archs
+            lipo "$binary" -verify_arch "$HEXPROOF_ARCH"
+          done
+          codesign --verify --deep --strict "$bundle"
+          python3 - "$bundle" <<'PY'
+          import pathlib, plistlib, re, subprocess, sys
+          root = pathlib.Path(sys.argv[1])
+          limit = (12, 7, 3)
+          problems = []
+          versions = {}
+          def parse(value):
+              numbers = tuple(int(s) for s in value.split("."))
+              return (numbers + (0, 0))[:3]
+          def check(name, value):
+              if parse(value) > limit:
+                  problems.append(f"{name} requires macOS {value}")
+          with (root / "Contents/Info.plist").open("rb") as f:
+              info = plistlib.load(f)
+          minimum = info.get("LSMinimumSystemVersionByArchitecture", {}).get(
+              "x86_64", info.get("LSMinimumSystemVersion"))
+          if minimum:
+              check("Info.plist (x86_64)", minimum)
+          # Check the Intel slice only. A universal framework can declare
+          # different minimum versions for Apple silicon and Intel.
+          magic = {bytes.fromhex(h) for h in (
+              "cffaedfe", "cefaedfe", "cafebabe", "cafebabf", "bebafeca", "bfbafeca")}
+          for path in sorted(root.rglob("*")):
+              if path.is_symlink() or not path.is_file():
+                  continue
+              with path.open("rb") as f:
+                  if f.read(4) not in magic:
+                      continue
+              name = str(path.relative_to(root))
+              proc = subprocess.run(["otool", "-arch", "x86_64", "-l", str(path)],
+                                    text=True, capture_output=True)
+              match = re.search(r"(?m)^\s*cmd LC_BUILD_VERSION\s*\n(?:[^\n]*\n){0,4}?\s*minos\s+([0-9.]+)", proc.stdout)
+              if not match:
+                  match = re.search(r"(?m)^\s*cmd LC_VERSION_MIN_MACOSX\s*\n[^\n]*\n\s*version\s+([0-9.]+)", proc.stdout)
+              if proc.returncode or not match:
+                  problems.append(f"Cannot verify x86_64 minimum OS for {name}: {proc.stderr.strip()}")
+                  continue
+              versions[name] = match[1]
+              check(name, match[1])
+          if not versions:
+              problems.append("No Mach-O deployment targets found")
+          else:
+              print(f"Checked {len(versions)} Intel binaries. Highest minimum macOS: {max(versions.values(), key=parse)}")
+          for problem in problems:
+              print(f"::error::{problem}")
+          if problems:
+              sys.exit(1)
+          PY
+          # Make the smoke test use the packaged plugins instead of Qt's SDK.
+          unset QT_PLUGIN_PATH QML2_IMPORT_PATH QML_IMPORT_PATH DYLD_FRAMEWORK_PATH DYLD_LIBRARY_PATH
+          "$exe" --version | grep -F "$HEXPROOF_VERSION"
+          "$exe" >"$unpack/startup.log" 2>&1 &
+          pid=$!
+          sleep 5
+          if ! kill -0 "$pid" 2>/dev/null; then
+            cat "$unpack/startup.log"
+            exit 1
+          fi
+          kill "$pid"
+          wait "$pid" || true
+          shasum -a 256 "$archive" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload packaged app with verification status
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ steps.verify.outcome == 'success' && 'Hexproof-Intel-Monterey' || 'Hexproof-Intel-Monterey-UNVERIFIED' }}
+          path: build/packages/Hexproof-3.3.0-macos-x86_64.zip
+          if-no-files-found: error
+          compression-level: 0
