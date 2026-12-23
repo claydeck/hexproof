@@ -60,9 +60,11 @@ jobs:
 
       # The package is ad-hoc signed, not notarized.
       - name: Build Intel app and package with the upstream script
+        id: package
         run: bash packaging/macos/build-bundle.sh
 
       - name: Verify Intel binaries, signature, version and startup
+        id: verify
         run: |
           set -euo pipefail
           archive="build/packages/Hexproof-${HEXPROOF_VERSION}-macos-${HEXPROOF_ARCH}.zip"
@@ -75,7 +77,9 @@ jobs:
           plugin="$(find "$bundle" -name libqwebp.dylib -print -quit)"
           test -n "$plugin"
           for binary in "$exe" "$bundle/Contents/MacOS/hexproof-forge-host" "$plugin"; do
-            lipo -verify_arch x86_64 "$binary"
+            echo "Checking $binary"
+            lipo "$binary" -archs
+            lipo "$binary" -verify_arch "$HEXPROOF_ARCH"
           done
           codesign --verify --deep --strict "$bundle"
           "$exe" --version | grep -F "$HEXPROOF_VERSION"
@@ -90,10 +94,11 @@ jobs:
           wait "$pid" || true
           shasum -a 256 "$archive" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload packaged app
+      - name: Upload packaged app with verification status
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: Hexproof-Intel-Mac
+          name: ${{ steps.verify.outcome == 'success' && 'Hexproof-Intel-Mac' || 'Hexproof-Intel-Mac-UNVERIFIED' }}
           path: build/packages/Hexproof-3.3.0-macos-x86_64.zip
           if-no-files-found: error
           compression-level: 0
