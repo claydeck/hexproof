@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Adapted from ClayStan404/hexproof v3.3.0, .github/workflows/release.yml
 # SPDX-FileCopyrightText: 2026 Hexproof contributors
-# Add this file to .github/workflows/ in your own repo. No fork or secrets needed.
+# Add to .github/workflows/ in your repo. To embed the server list, set
+# the HEXPROOF_PUBLIC_SERVERS_JSON Actions secret to the JSON file's contents.
 name: Hexproof 3.3.0 - Intel Mac
 on:
   workflow_dispatch:
@@ -43,8 +44,21 @@ jobs:
       - uses: ./.github/actions/setup-forge-build
       - uses: ./.github/actions/setup-qt
 
-      # Without the upstream private server directory, CMake uses servers.example.json.
-      # Use a custom server in the client. The package is ad-hoc signed, not notarized.
+      - name: Validate and stage the optional server directory
+        env:
+          HEXPROOF_PUBLIC_SERVERS_JSON: ${{ secrets.HEXPROOF_PUBLIC_SERVERS_JSON }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$HEXPROOF_PUBLIC_SERVERS_JSON" ]]; then
+            echo "::warning::No server directory supplied. Using example servers only."
+            exit 0
+          fi
+          directory="$RUNNER_TEMP/hexproof-servers.json"
+          python3 tools/write-server-directory.py "$directory"
+          echo "HEXPROOF_SERVER_DIRECTORY_FILE=$directory" >> "$GITHUB_ENV"
+          echo "Validated server directory for the Intel build."
+
+      # The package is ad-hoc signed, not notarized.
       - name: Build Intel app and package with the upstream script
         run: bash packaging/macos/build-bundle.sh
 
