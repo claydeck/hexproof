@@ -6,13 +6,22 @@
 name: Hexproof 3.3.0 - Intel Monterey
 on:
   workflow_dispatch:
+    inputs:
+      intel_runner:
+        description: 'Intel build host (target remains Monterey 12.7.3)'
+        type: choice
+        required: true
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-15-intel
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.intel_runner == 'macos-15-intel' && 'macos-15-intel' || 'macos-26-intel' }}
     timeout-minutes: 120
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
