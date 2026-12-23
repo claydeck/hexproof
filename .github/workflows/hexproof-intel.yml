@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Adapted from ClayStan404/hexproof v3.3.0, .github/workflows/release.yml
+# SPDX-FileCopyrightText: 2026 Hexproof contributors
+# Add this file to .github/workflows/ in your own repo. No fork or secrets needed.
+name: Hexproof 3.3.0 - Intel Mac
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      HEXPROOF_ARCH: x86_64
+      HEXPROOF_MACOS_DEPLOYMENT_TARGET: '13.0'
+      HEXPROOF_VERSION: '3.3.0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out upstream Hexproof v3.3.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ClayStan404/hexproof
+          ref: cd11a54521b9de69350938d4186fd96e909ab23e
+          persist-credentials: false
+
+      - name: Verify native Intel runner
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$HEXPROOF_ARCH"
+          xcodebuild -version
+          cmake --version
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: apps/server/go.mod
+          cache-dependency-path: apps/server/go.sum
+      - uses: ./.github/actions/setup-forge-build
+      - uses: ./.github/actions/setup-qt
+
+      # Without the upstream private server directory, CMake uses servers.example.json.
+      # Use a custom server in the client. The package is ad-hoc signed, not notarized.
+      - name: Build Intel app and package with the upstream script
+        run: bash packaging/macos/build-bundle.sh
+
+      - name: Verify Intel binaries, signature, version and startup
+        run: |
+          set -euo pipefail
+          archive="build/packages/Hexproof-${HEXPROOF_VERSION}-macos-${HEXPROOF_ARCH}.zip"
+          unpack="$(mktemp -d "$RUNNER_TEMP/hexproof.XXXXXX")"
+          ditto -x -k "$archive" "$unpack"
+          apps=("$unpack"/*.app)
+          bundle="${apps[0]}"
+          exe="$bundle/Contents/MacOS/hexproof"
+          test -x "$exe"
+          plugin="$(find "$bundle" -name libqwebp.dylib -print -quit)"
+          test -n "$plugin"
+          for binary in "$exe" "$bundle/Contents/MacOS/hexproof-forge-host" "$plugin"; do
+            lipo -verify_arch x86_64 "$binary"
+          done
+          codesign --verify --deep --strict "$bundle"
+          "$exe" --version | grep -F "$HEXPROOF_VERSION"
+          "$exe" >"$unpack/startup.log" 2>&1 &
+          pid=$!
+          sleep 5
+          if ! kill -0 "$pid" 2>/dev/null; then
+            cat "$unpack/startup.log"
+            exit 1
+          fi
+          kill "$pid"
+          wait "$pid" || true
+          shasum -a 256 "$archive" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload packaged app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Hexproof-Intel-Mac
+          path: build/packages/Hexproof-3.3.0-macos-x86_64.zip
+          if-no-files-found: error
+          compression-level: 0
